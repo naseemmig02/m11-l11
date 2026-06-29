@@ -37,43 +37,119 @@ Methodology pointers:
   - See Common Pitfalls #1-#4 in the lab guide.
 """
 
-# TODO: import Counter, Histogram, Gauge from prometheus_client.
+import json
+import logging
+import time
+import uuid
+from contextvars import ContextVar
 
-# TODO: declare the three metric families at module scope.
-#
-#   requests_total           — Counter, labels (path, status)
-#   request_latency_seconds  — Histogram, label (path); use the default
-#                              Prometheus latency buckets.
-#   inflight_requests        — Gauge, no labels.
-#
-# Do not over-label — see the cardinality discussion in the M11 reading.
+from prometheus_client import Counter, Histogram, Gauge
 
 
-# TODO: implement RequestIdMiddleware (ASGI middleware class).
-#
-#   - __init__(self, app): store app.
-#   - __call__(self, scope, receive, send): generate a request id, store it
-#     somewhere the logging layer can read (a ContextVar is the standard
-#     pattern), and arrange for the outbound response to carry an
-#     `X-Request-ID` header.
-#
-#   The autograder asserts the response header is present and at least 8
-#   characters long.
+requests_total = Counter(
+    "requests_total",
+    "Total number of requests",
+    ["path", "status"]
+)
+
+request_latency_seconds = Histogram(
+    "request_latency_seconds",
+    "Request latency in seconds",
+    ["path"]
+)
+
+inflight_requests = Gauge(
+    "inflight_requests",
+    "Number of requests currently in flight"
+)
 
 
-# TODO: implement StructuredLoggingMiddleware (ASGI middleware class).
-#
-#   - On response, emit one JSON line containing the keys:
-#       request_id, path, status, latency_ms
-#     plus any other keys you find useful. The autograder asserts the four
-#     keys above are present and parseable as JSON.
+request_id_var: ContextVar[str] = ContextVar("request_id")
+_logger = logging.getLogger("m11.api")
 
 
-# TODO: implement MetricsMiddleware (ASGI middleware class).
-#
-#   - On request: increment inflight_requests.
-#   - Around the route handler: time the request.
-#   - On response: increment requests_total with the (path, status) label
-#     pair, observe the latency histogram, decrement inflight_requests.
-#
-#   Do not include high-cardinality labels (no user id, no query string).
+class RequestIdMiddleware:
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        request_id = uuid.uuid4().hex
+        request_id_var.set(request_id)
+
+        async def send_wrapper(message):
+            if message["type"] == "http.response.start":
+                message["headers"] = [
+                    *message["headers"],
+                    (b"x-request-id", request_id.encode())
+                ]
+            await send(message)
+
+        await self.app(scope, receive, send_wrapper)
+
+
+class StructuredLoggingMiddleware:
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = scope["path"]
+        start_time = time.time()
+        status_code = 500
+
+        async def send_wrapper(message):
+            nonlocal status_code
+            if message["type"] == "http.response.start":
+                status_code = message["status"]
+            await send(message)
+
+        await self.app(scope, receive, send_wrapper)
+
+        latency_ms = (time.time() - start_time) * 1000
+        request_id = request_id_var.get(None)
+
+        log_entry = {
+            "request_id": request_id,
+            "path": path,
+            "status": status_code,
+            "latency_ms": latency_ms,
+            "ts": time.time(),
+            "level": "INFO"
+        }
+        _logger.info(json.dumps(log_entry))
+
+
+class MetricsMiddleware:
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = scope["path"]
+        status_code = 500
+        start_time = time.time()
+        inflight_requests.inc()
+
+        async def send_wrapper(message):
+            nonlocal status_code
+            if message["type"] == "http.response.start":
+                status_code = message["status"]
+            await send(message)
+
+        try:
+            await self.app(scope, receive, send_wrapper)
+        finally:
+            elapsed = time.time() - start_time
+            requests_total.labels(path=path, status=str(status_code)).inc()
+            request_latency_seconds.labels(path=path).observe(elapsed)
+            inflight_requests.dec()

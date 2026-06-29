@@ -82,6 +82,15 @@ bash seed_neo4j.sh
 bash seed_weaviate.sh
 ```
 
+## Observability
+
+This lab adds three Prometheus metric families to the M10 backend:
+- `requests_total`: A counter with labels for path and status code, tracking the total number of requests
+- `request_latency_seconds`: A histogram with path labels, measuring request latency using the default Prometheus buckets (0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 7.5, 10 seconds)
+- `inflight_requests`: A gauge without labels, showing the number of concurrent requests
+
+The /metrics endpoint exposes these metrics in Prometheus format, which can be scraped by a Prometheus server. The observability layer also includes request-id middleware (attaches a unique ID to each response and log entry) and structured logging middleware (emits JSON logs with request_id, path, status, and latency_ms).
+
 ## Run the autograder locally
 
 ```bash
