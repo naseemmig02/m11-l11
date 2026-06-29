@@ -19,19 +19,40 @@ The autograder does not import your test function names; rename them
 freely.
 """
 
-import pytest
+import json
+from fastapi.testclient import TestClient
+from api.main import app
 
 
-def test_one():
-    # TODO: write a meaningful test of your observability layer here.
-    pytest.fail("Not implemented -- write your test here")
+client = TestClient(app)
 
 
-def test_two():
-    # TODO: write a meaningful test of your observability layer here.
-    pytest.fail("Not implemented -- write your test here")
+def test_request_id_header():
+    response = client.get("/healthz")
+    assert response.status_code == 200
+    assert "x-request-id" in response.headers
+    assert len(response.headers["x-request-id"]) > 0
 
 
-def test_three():
-    # TODO: write a meaningful test of your observability layer here.
-    pytest.fail("Not implemented -- write your test here")
+def test_requests_total_counter():
+    response = client.get("/healthz")
+    assert response.status_code == 200
+    metrics_response = client.get("/metrics")
+    assert 'requests_total{path="/healthz",status="200"}' in metrics_response.text
+
+
+def test_structured_log_has_request_id(caplog):
+    with caplog.at_level("INFO"):
+        response = client.get("/healthz")
+    assert response.status_code == 200
+    request_id = response.headers["x-request-id"]
+    found = False
+    for record in caplog.records:
+        try:
+            log_entry = json.loads(record.message)
+            if log_entry.get("request_id") == request_id:
+                found = True
+                break
+        except json.JSONDecodeError:
+            continue
+    assert found
